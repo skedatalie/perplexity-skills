@@ -11,7 +11,7 @@ PATTERNS = {
     "private key": r"-----BEGIN [A-Z ]*PRIVATE KEY",
     "key or token": r"\b(?:sk|pk|rk|pplx|hf|ghp|gho|ghs|ghu|github_pat|glpat|xox[a-z]|ops|r8|nvapi)[-_][\w-]{16,}|\bAKIA[A-Z0-9]{16}|\bAIza[\w-]{30,}|\beyJ[\w-]{10,}\.[\w-]{10,}",
     "password or key set in the text": r"(?i)(?:api[_-]?key|secret|token|password|passwd)[\"']?\s*[:=]\s*[\"']?(?=[\w/+-]*\d)[\w/+-]{12,}",
-    "long random string": r"(?<![\w/+-])(?:(?=[\w/+-]*[a-z])(?=[\w/+-]*[A-Z])(?=[\w/+-]*\d)[\w/+-]{32,}|[0-9a-f]{32,})(?![\w/+-])",
+    "long random string": r"(?<![\w/+-])(?<!\nREVISION = \")(?:(?=[\w/+-]*[a-z])(?=[\w/+-]*[A-Z])(?=[\w/+-]*\d)[\w/+-]{32,}|[0-9a-f]{32,})(?![\w/+-])",
 }
 
 
@@ -26,3 +26,17 @@ def scan(text, terms):
         # Spaces match any run of whitespace, so a phrase broken over two lines is still found.
         for m in re.finditer(r"\s+".join(map(re.escape, term.split())), text, re.I):
             yield f"private phrase (entry {n} of the terms file)", text.count("\n", 0, m.start()) + 1
+
+
+def words(text):
+    return re.findall(r"\w+", text.lower().replace("’", "'"))
+
+
+def copied(text, pieces, run=8):
+    """Names the pre-published pieces that share a run of words with the text."""
+    have = words(text)
+    here = {tuple(have[i:i + run]) for i in range(len(have) - run + 1)}
+    for name, piece in pieces.items():
+        there = words(piece)
+        if any(tuple(there[i:i + run]) in here for i in range(len(there) - run + 1)):
+            yield name

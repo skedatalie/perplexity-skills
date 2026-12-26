@@ -9,15 +9,20 @@ outside this repository. Every new commit is scanned in full, not only the last 
 the history is public too. A file that is not public yet must be named with --new-file PATH.
 
 The scan finds listed phrases and things with a recognizable shape: keys, email addresses,
-phone numbers, home folders, private links. When it finds nothing, Perplexity Decider reads the
-added text (classify.py) and holds what looks private. Both can miss things. Read the whole diff
-before you publish.
+phone numbers, home folders, private links. Next, still on this machine, the added text is compared
+with the pre-published pieces, and PII-Tracer looks for personal details (pii.py). Only when all of
+that finds nothing does Perplexity Decider read the added text (classify.py). Each can miss things.
+Read the whole diff before you publish.
+
+A pre-published piece is professional writing its owner has decided to try to publish. Keep a .txt or
+.md copy of each in a folder called pre-published, next to FILE. Other writing is not held.
 """
 import argparse, os, re, subprocess, sys
 from pathlib import Path
 
-from classify import Unavailable, classify
-from scan import SAFE_EMAIL, scan
+from classify import Unavailable, classify, piece_id, unread
+from pii import Missing, personal_details
+from scan import SAFE_EMAIL, copied, scan
 
 ROOT = Path(__file__).resolve().parent.parent
 REPO = "skedatalie/perplexity-skills"
@@ -144,17 +149,35 @@ def main():
     found = list(problems_in(commits, public, terms, set(args.new_file)))
     if found:
         stop("\n- " + "\n- ".join(found))
+    folder = args.terms.resolve().parent / "pre-published"
+    drafts = {p.name: p.read_text(encoding="utf-8") for p in sorted(folder.glob("*")) if p.suffix in (".txt", ".md")}
+    print(f"{len(drafts)} pre-published piece(s) on the list.")
+    sources = list(added(commits))
+    for name, lines in sources:
+        for piece in copied("\n".join(text for _, text in lines), drafts):
+            found.append(f"{name}: has words from the pre-published piece {piece}")
+    if found:
+        stop("\n- " + "\n- ".join(found))
+    todo = unread(sources)
+    ask_owner = ("ask the owner about each of these. If the owner says it may be public, add its id to "
+                 "guard/reviewed.txt:\n- ")
     try:
-        held = classify(added(commits), "code")
+        held = [f"{todo[text][0]}, from line {todo[text][1]}: may have {', '.join(kinds)}, id {piece_id(text)}"
+                for text, kinds in personal_details(todo)]
+    except Missing as e:
+        stop(f"PII-Tracer can't run here ({e}). Install torch and transformers, see README.md")
+    if held:
+        stop(ask_owner + "\n- ".join(held))
+    try:
+        held = classify(todo, "code")
     except Unavailable as e:
         stop(f"Perplexity could not check the text ({e})")
     if held:
-        stop("ask the owner about each of these. If the owner says it may be public, add its id to "
-             "guard/reviewed.txt:\n- " + "\n- ".join(held))
+        stop(ask_owner + "\n- ".join(held))
 
     if not args.publish:
         print(git("log", "-p", "--reverse", "--no-color", "--format=commit %H%nAuthor: %an <%ae>%n%n%B", "origin/main..HEAD"))
-        print(f"\nThe scan and Perplexity found nothing in {len(commits)} new commit(s). Both can miss "
+        print(f"\nThe checks found nothing in {len(commits)} new commit(s). They can miss "
               f"private prose, so read everything above.\nIf all of it may be public: --publish {head}\nLock on GitHub: {lock_state()}")
         return
     if args.publish != head:

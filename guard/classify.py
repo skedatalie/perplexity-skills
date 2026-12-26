@@ -46,13 +46,8 @@ COMMON = {
         "It uses general words, a public website address or a placeholder."),
 }
 QUESTIONS = {
-    # Decider can't know whether a piece is already out, so the owner clears published ones.
-    "code": {**COMMON, "writing meant for publication": yes_no(
-        "Is any of the text a passage from a piece of writing being prepared for publication, such as an essay, "
-        "article, academic paper, story, play or book?",
-        "It holds sentences of the piece itself: argument, narration, dialogue or analysis.",
-        "It is software, instructions, settings, documentation, a citation, a letter, an email, a reminder, "
-        "a casual note, or instructions about writing.")},
+    # Whether a piece of writing is pre-published is the owner's decision, so publish.py compares with a list.
+    "code": COMMON,
     # Essays belong on a site, so there only messages and working notes are held.
     "site": {**COMMON, "message or working note": yes_no(
         "Is any of the text a private message, a diary entry, or a working note that was not meant for readers?",
@@ -115,14 +110,19 @@ def ask(text, questions):
     raise Unavailable(problem)
 
 
-def classify(sources, kind):
-    """sources: (name, [(line number, text), ...]). Returns the held pieces as sentences."""
-    questions, passed = QUESTIONS[kind], reviewed()
-    todo = {}
+def unread(sources):
+    """sources: (name, [(line number, text), ...]). Returns {piece: (name, line)} without the reviewed pieces."""
+    passed, todo = reviewed(), {}
     for name, lines in sources:
         for start, text in pieces(lines):
             if piece_id(text) not in passed:
                 todo.setdefault(text, (name, start))
+    return todo
+
+
+def classify(todo, kind):
+    """Asks about each piece from unread(). Returns the held ones as sentences."""
+    questions = QUESTIONS[kind]
     with ThreadPoolExecutor(4) as pool:
         answers = list(pool.map(lambda text: ask(text, questions), todo))
     held = []
@@ -155,7 +155,7 @@ def site():
         held += [f"{name}, line {n}: {w}" for w, n in sorted(found)]
         if not found:
             sources.append((name, list(enumerate(text.splitlines(), 1))))
-    return held + classify(sources, "site")
+    return held + classify(unread(sources), "site")
 
 
 if __name__ == "__main__":
