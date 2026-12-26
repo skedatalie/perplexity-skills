@@ -1,0 +1,1 @@
+This repository is public. Never run `git push` or write to it through the GitHub API, pull requests, issues or the wiki. Publish only with `guard/publish.py`, as README.md describes, and read the whole diff first.

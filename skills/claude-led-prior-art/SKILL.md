@@ -27,9 +27,10 @@ For an idea someone thinks may be new. Claude works out what the idea would be c
    HANDLE is the credential's handle, such as `custom-cred:<id>@api.anthropic.com`. Claude writes `plan.json`.
 3. Work through every item in the plan. Run its searches, and add your own when they miss. Find every close work you can for each item. Copy the passage where the work comes closest to the idea, not its general topic sentence. Follow the references of the closest works, and look at who cites them.
    Open the page that settles the item. A search snippet is not a reading.
+   Work on several items side by side where you can. Don't make one wait for another.
 4. Write `JOB/evidence.json` in the shape below.
 5. Run `python3 scripts/claude_lead.py check JOB`. It is free. It finds missing fields, and looks for each passage on its page. Fix what it lists. When a passage is "not on page", open the page again and copy the exact words, or remove the finding.
-6. Run `pplx credentials run HANDLE -- python3 scripts/claude_lead.py review JOB`. If it prints `FOLLOW UP`, run those searches, add the results to `evidence.json`, and repeat steps 5 and 6. There can be two follow-up rounds. When it prints `Review done`, go on.
+6. Run `pplx credentials run HANDLE -- python3 scripts/claude_lead.py review JOB`. If it prints `FOLLOW UP`, run all of those searches side by side, add what you find to `evidence.json` and every search to its `searches`, and repeat steps 5 and 6. If they find no new passage, repeat them anyway: the script then ends the review without another paid call. There can be two follow-up rounds. If it prints `REVIEW AGAIN`, run the same command once more. When it prints `Review done`, go on.
 7. Run `python3 scripts/claude_lead.py render JOB`. Give the user `report.md` unchanged, and put its summary in the chat.
 
 ## evidence.json

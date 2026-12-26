@@ -1,5 +1,5 @@
 {
   "name": "claude-led-skills",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Three research skills in which Claude plans the work and judges the evidence, and Perplexity Computer searches and copies the passages: claim check, prior art search, and research."
 }

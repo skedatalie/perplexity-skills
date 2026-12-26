@@ -7,18 +7,21 @@
   review JOB            a paid Claude call: evidence.json -> review.json
   render JOB            free: review.json + evidence.json -> report.md
 
-Standard library and curl only. The API key never appears here: the platform's credential
+Reviews after the first cover only the items whose evidence changed, and none is paid for when
+nothing changed. Standard library and curl only, plus pdftotext for PDFs when it is installed. The API key never appears here: the platform's credential
 vault adds it to requests to api.anthropic.com. Every call is logged in
 JOB/ledger.json, and a call that could pass the job's limits is refused.
 """
-import argparse, html, json, os, re, subprocess, sys, tempfile, time
+import argparse, hashlib, html, json, os, re, shutil, subprocess, sys, tempfile, time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 URL = os.environ.get("CLAUDE_API_URL", "https://api.anthropic.com/v1/messages")
 PRICES = {"claude-opus-5-6": (4.0, 20.0), "claude-sonnet-5-6": (2.0, 10.0)}  # USD per 1M tokens
 EFFORT = "xhigh"
 MAX_OUTPUT = 128000            # the model's own maximum, thinking included
+SHORT_PAGE = 150               # fewer words is a browser check or an empty shell, not the page
 FOLLOW_UPS = 2                 # extra rounds of searching Claude may ask for
 MAX_PLANS, MAX_REVIEWS = 2, 5  # room for a retry after a failed call
 MAX_USD = 10.00                # stops a runaway job; a normal one is far below it
@@ -150,6 +153,7 @@ def ask_claude(job, stage, system, user, schema, model):
     entry = {"stage": stage, "model": model, "usd": round(ceiling, 4), "status": "sent"}
     log["calls"].append(entry)
     save(job / "ledger.json", log)
+    began = time.monotonic()
 
     for attempt in (1, 2):
         try:
@@ -158,7 +162,7 @@ def ask_claude(job, stage, system, user, schema, model):
                 reply = read_stream(text)
                 break
         except (ConnectionError, ValueError) as e:
-            entry["status"] = "no reply"
+            entry.update(status="no reply", seconds=round(time.monotonic() - began))
             save(job / "ledger.json", log)
             stop(f"no usable reply from Claude ({e}). It may still have been billed.")
         detail = text[:400]
@@ -183,11 +187,14 @@ def ask_claude(job, stage, system, user, schema, model):
     tokens_out = usage.get("output_tokens") or 0
     entry.update(usd=round((tokens_in * price_in + tokens_out * price_out) / 1e6, 4),
                  tokens_in=tokens_in, tokens_out=tokens_out,
-                 answered_by=reply.get("model"), status=reply.get("stop_reason"))
+                 answered_by=reply.get("model"), status=reply.get("stop_reason"),
+                 seconds=round(time.monotonic() - began))
     save(job / "ledger.json", log)
     if reply.get("stop_reason") != "end_turn":
         stop(f"Claude stopped early ({reply.get('stop_reason')}). Nothing was saved.")
     texts = [b["text"] for b in reply.get("content", []) if b.get("type") == "text"]
+    # Kept as it came, so a paid reply is never lost to a later problem.
+    (job / f"reply-{len(log['calls'])}-{stage}.txt").write_text("\n".join(texts), encoding="utf-8")
     try:
         return json.loads(texts[-1])
     except (IndexError, json.JSONDecodeError):
@@ -256,10 +263,18 @@ def page_text(url):
         return None
     try:
         request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(request, timeout=20) as r:
-            if not r.headers.get_content_type().startswith("text/"):
+        with urllib.request.urlopen(request, timeout=30) as r:
+            kind, raw = r.headers.get_content_type(), r.read(60_000_000)
+            charset = r.headers.get_content_charset() or "utf-8"
+        if raw[:5] == b"%PDF-":
+            if not shutil.which("pdftotext"):
                 return None
-            raw = r.read(5_000_000).decode(r.headers.get_content_charset() or "utf-8", "replace")
+            raw = subprocess.run(["pdftotext", "-q", "-", "-"], input=raw, capture_output=True,
+                                 timeout=120).stdout.decode("utf-8", "replace")
+            return plain(re.sub(r"(\w)-\n(\w)", r"\1\2", raw)) or None
+        if not kind.startswith("text/"):
+            return None
+        raw = raw.decode(charset, "replace")
     except Exception:
         return None
     raw = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", raw)
@@ -268,26 +283,51 @@ def page_text(url):
     return plain(html.unescape(re.sub(r"<[^>]+>", " ", raw)))
 
 
+def mark(finding, url):
+    """Ties a check to the passage and page it was made for, so a later edit shows."""
+    return hashlib.sha256(f"{url}\n{finding['passage']}".encode()).hexdigest()[:16]
+
+
 def cmd_check(job, _):
     plan, evidence = load(job / "plan.json"), load(job / "evidence.json")
     found = problems_in(plan, evidence)
     if found:
         stop("fix evidence.json, then check again:\n- " + "\n- ".join(found))
     urls = {s["id"]: s["url"] for s in evidence["sources"]}
-    pages, counts = {}, {"on page": 0, "not on page": 0, "not checked": 0}
-    for item in evidence["items"]:
-        for f in item.get("findings", []):
-            url = urls[f["source_id"]]
-            if url not in pages:
-                pages[url] = page_text(url)
-            page = pages[url]
-            f["passage_check"] = ("not checked" if page is None else
-                                  "on page" if plain(f["passage"]) in page else "not on page")
-            counts[f["passage_check"]] += 1
-            if f["passage_check"] == "not on page":
-                print(f"item {item['id']}: this passage was not found at {url}: {f['passage'][:90]}")
+    findings = [(item["id"], f, urls[f["source_id"]])
+                for item in evidence["items"] for f in item.get("findings", [])]
+    # A passage already found on its page needs no second look unless it was edited.
+    todo = [x for x in findings
+            if x[1].get("passage_check") != "on page" or x[1].get("checked") != mark(x[1], x[2])]
+    wanted = list({url for _, _, url in todo})
+    with ThreadPoolExecutor(12) as pool:
+        pages = dict(zip(wanted, pool.map(page_text, wanted)))
+    for pid, f, url in todo:
+        page = pages[url]
+        there = page is not None and plain(f["passage"]) in page
+        f["passage_check"] = ("on page" if there else "not checked"
+                              if page is None or len(page.split()) < SHORT_PAGE else "not on page")
+        f["checked"] = mark(f, url)
+        if f["passage_check"] == "not on page":
+            print(f"item {pid}: this passage was not found at {url}: {f['passage'][:90]}")
     save(job / "evidence.json", evidence)
-    print("Evidence is complete. Passages: " + ", ".join(f"{v} {k}" for k, v in counts.items()))
+    counts = [f["passage_check"] for _, f, _ in findings]
+    print("Evidence is complete. Passages: " + ", ".join(
+        f"{counts.count(k)} {k}" for k in ("on page", "not on page", "not checked")))
+
+
+def fingerprints(evidence):
+    """For each item, a mark of what a verdict could rest on: its passages and their sources."""
+    sources = {s["id"]: s for s in evidence["sources"]}
+    return {i["id"]: hashlib.sha256(json.dumps(
+        [[f.get("text"), f["passage"], f.get("passage_check"), sources[f["source_id"]]]
+         for f in i.get("findings", [])], sort_keys=True).encode()).hexdigest()[:16]
+        for i in evidence["items"]}
+
+
+ROUND_NOTE = """
+
+This is a later round, which changes the rule about returning every plan item. earlier_review holds your rulings so far, and review_these lists the items to rule on now, because their evidence is new or they have no ruling yet. Return each of those exactly once. Also return any other item whose ruling the new evidence should change. Leave the rest out of items: their earlier rulings stand and are kept word for word. Write summary for the whole job, covering every item. evidence.searches lists the searches already run, so ask in follow_up_searches only for something different that could still change a verdict."""
 
 
 def cmd_review(job, args):
@@ -295,22 +335,49 @@ def cmd_review(job, args):
     found = problems_in(plan, evidence)
     if found:
         stop("run check first:\n- " + "\n- ".join(found))
-    if any("passage_check" not in f for i in evidence["items"] for f in i.get("findings", [])):
-        stop("some passages are new since the last check. Run check first.")
-    user = json.dumps({"task": (job / "task.md").read_text(encoding="utf-8"),
-                       "plan": plan, "evidence": evidence}, ensure_ascii=False)
-    review = ask_claude(job, "review", prompt("review.md"), user, REVIEW_SCHEMA, args.model)
-    if sorted(ids_of(review)) != sorted(ids_of(plan)):
-        stop("the review doesn't cover each item of the plan exactly once. Nothing was saved.")
-    known = {s["id"] for s in evidence["sources"]}
-    unknown = {s for i in review["items"] for s in i["source_ids"]} - known
-    if unknown:
-        stop(f"the review cites sources that don't exist: {sorted(unknown)}. Nothing was saved.")
-    save(job / "review.json", review)
-    reviews = sum(c["stage"] == "review" and c["status"] == "end_turn"
-                  for c in ledger(job)["calls"])
-    gaps = [i for i in review["items"] if i["follow_up_searches"]]
-    if gaps and reviews <= FOLLOW_UPS:
+    urls = {s["id"]: s["url"] for s in evidence["sources"]}
+    if any(f.get("checked") != mark(f, urls[f["source_id"]])
+           for i in evidence["items"] for f in i.get("findings", [])):
+        stop("some passages are new or edited since the last check. Run check first.")
+    ids, now = ids_of(plan), fingerprints(evidence)
+    earlier = load(job / "review.json") if (job / "review.json").exists() else None
+    judged = earlier["judged"] if earlier else {}
+    todo = [i for i in ids if judged.get(i) != now[i]]
+    if not todo:
+        print("Review done: no evidence has changed since Claude last ruled, so it wasn't asked "
+              "again. Run render.")
+        return
+    material = {"task": (job / "task.md").read_text(encoding="utf-8"), "plan": plan,
+                "evidence": evidence}
+    system = prompt("review.md")
+    if earlier:
+        system += ROUND_NOTE
+        material["earlier_review"] = {k: earlier[k] for k in ("items", "summary")}
+        material["review_these"] = todo
+    reply = ask_claude(job, "review", system, json.dumps(material, ensure_ascii=False),
+                       REVIEW_SCHEMA, args.model)
+
+    # Keep every usable ruling. One that is missing, or cites a source that isn't there, is
+    # asked for again on its own.
+    known, new = {s["id"] for s in evidence["sources"]}, {}
+    for item in reply["items"]:
+        if item["id"] in ids and set(item["source_ids"]) <= known:
+            new[item["id"]] = item
+    kept = {i["id"]: i for i in earlier["items"]} if earlier else {}
+    missing = [i for i in todo if i not in new]
+    for i in missing:
+        kept.pop(i, None)
+    rulings = {**kept, **new}
+    judged = {i: now[i] for i in rulings}
+    rounds = (earlier["rounds"] if earlier else 0) + (not missing)
+    save(job / "review.json", {"items": [rulings[i] for i in ids if i in rulings],
+                               "summary": reply["summary"], "judged": judged, "rounds": rounds})
+    if missing:
+        print(f"REVIEW AGAIN: Claude left out {', '.join(missing)}. Run review once more. It asks "
+              "only about those.")
+        return
+    gaps = [i for i in new.values() if i["follow_up_searches"]]
+    if gaps and rounds <= FOLLOW_UPS:
         print("FOLLOW UP on these, add what you find to evidence.json, then check and review:")
         for i in gaps:
             print(f"- {i['id']}: " + " | ".join(i["follow_up_searches"]))
@@ -320,6 +387,9 @@ def cmd_review(job, args):
 
 def cmd_render(job, _):
     plan, evidence, review = (load(job / f"{n}.json") for n in ("plan", "evidence", "review"))
+    left = [i for i in ids_of(plan) if i not in ids_of(review)]
+    if left:
+        stop(f"there is no ruling yet on {', '.join(left)}. Run review again first.")
     questions = {i["id"]: i["question"] for i in plan["items"]}
     findings = {i["id"]: i.get("findings", []) for i in evidence["items"]}
     out = [f"# {CONFIG['title']}", "", review["summary"], ""]
@@ -342,7 +412,8 @@ def cmd_render(job, _):
     out += [f"- Could not open: {p}" for p in evidence.get("unopened", [])]
     out += [f"- Assumed: {a}" for a in plan["assumptions"]]
     calls = ledger(job)["calls"]
-    out += ["", f"Claude calls: {len(calls)}, about ${sum(c['usd'] for c in calls):.2f}. "
+    minutes = sum(c.get("seconds", 0) for c in calls) / 60
+    out += ["", f"Claude calls: {len(calls)}, {minutes:.0f} minutes, about ${sum(c['usd'] for c in calls):.2f}. "
             "Every source here was found and quoted by Perplexity. Open one before relying on it."]
     (job / "report.md").write_text("\n".join(out) + "\n", encoding="utf-8")
     print(f"Wrote {job / 'report.md'}")
