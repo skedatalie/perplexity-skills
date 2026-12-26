@@ -9,27 +9,19 @@ outside this repository. Every new commit is scanned in full, not only the last 
 the history is public too. A file that is not public yet must be named with --new-file PATH.
 
 The scan finds listed phrases and things with a recognizable shape: keys, email addresses,
-phone numbers, home folders, private links. It can't tell that ordinary prose is private.
-Read the whole diff before you publish.
+phone numbers, home folders, private links. When it finds nothing, Perplexity Decider reads the
+added text (classify.py) and holds what looks private. Both can miss things. Read the whole diff
+before you publish.
 """
 import argparse, os, re, subprocess, sys
 from pathlib import Path
 
+from classify import Unavailable, classify
+from scan import SAFE_EMAIL, scan
+
 ROOT = Path(__file__).resolve().parent.parent
 REPO = "skedatalie/perplexity-skills"
 MAX_BYTES = 100_000
-SAFE_EMAIL = re.compile(r"(?i)(noreply@anthropic\.com|noreply@github\.com|[^@\s]+@users\.noreply\.github\.com)")
-PATTERNS = {
-    "email address": r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+",
-    "home folder or mounted path": r"(?i)(?:/(?:home|users)/|[a-z]:\\users\\|/mnt/)\w",
-    "private link": r"(?i)(?:claude\.ai/\w|(?:docs|drive)\.google\.com/|chatgpt\.com/\w|[\w-]+\.ts\.net)",
-    "local network address": r"\b(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))(?:\.\d{1,3}){2,3}\b",
-    "phone number": r"(?<!\d)(?:\+\d[ .-]?)?\(?\d{3}\)?[ .-]\d{3}[ .-]\d{4}(?!\d)",
-    "private key": r"-----BEGIN [A-Z ]*PRIVATE KEY",
-    "key or token": r"\b(?:sk|pk|rk|pplx|hf|ghp|gho|ghs|ghu|github_pat|glpat|xox[a-z]|ops|r8|nvapi)[-_][\w-]{16,}|\bAKIA[A-Z0-9]{16}|\bAIza[\w-]{30,}|\beyJ[\w-]{10,}\.[\w-]{10,}",
-    "password or key set in the text": r"(?i)(?:api[_-]?key|secret|token|password|passwd)[\"']?\s*[:=]\s*[\"']?(?=[\w/+-]*\d)[\w/+-]{12,}",
-    "long random string": r"(?<![\w/+-])(?:(?=[\w/+-]*[a-z])(?=[\w/+-]*[A-Z])(?=[\w/+-]*\d)[\w/+-]{32,}|[0-9a-f]{32,})(?![\w/+-])",
-}
 HOOK = """#!/bin/sh
 # Written by guard/publish.py: refuses any push that did not come through it.
 while read -r _ sha _ _; do
@@ -45,19 +37,6 @@ def git(*args, raw=False, **kw):
 
 def stop(message):
     sys.exit("STOPPED, nothing was pushed: " + message)
-
-
-def scan(text, terms):
-    """Yields (what, line number). The match itself is not printed, so logs stay clean."""
-    for name, pattern in PATTERNS.items():
-        for m in re.finditer(pattern, text):
-            if name == "email address" and SAFE_EMAIL.fullmatch(m.group()):
-                continue
-            yield name, text.count("\n", 0, m.start()) + 1
-    for n, term in enumerate(terms, 1):
-        # Spaces match any run of whitespace, so a phrase broken over two lines is still found.
-        for m in re.finditer(r"\s+".join(map(re.escape, term.split())), text, re.I):
-            yield f"private phrase (entry {n} of the terms file)", text.count("\n", 0, m.start()) + 1
 
 
 def tree(commit):
@@ -98,6 +77,25 @@ def problems_in(commits, public, terms, allowed_new):
                 continue
             for what, line in scan(text, terms):
                 yield f"{short}: {what} in {path}, line {line}"
+
+
+def added(commits):
+    """Each commit's message and the lines it adds, with their line numbers."""
+    for c in commits:
+        yield f"{c[:7]}: commit message", list(enumerate(git("show", "-s", "--format=%B", c).splitlines(), 1))
+        name, number, lines = None, 0, []
+        for line in git("show", "--format=", "-U0", "--no-color", "--no-ext-diff", "--no-renames", c).split("\n"):
+            if line.startswith("diff --git "):
+                if lines:
+                    yield name, lines
+                name, number, lines = f"{c[:7]}: {line.split(' b/', 1)[-1]}", 0, []
+            elif line.startswith("@@"):
+                number = int(re.search(r"\+(\d+)", line).group(1))
+            elif line.startswith("+") and number:
+                lines.append((number, line[1:]))
+                number += 1
+        if lines:
+            yield name, lines
 
 
 def lock_state():
@@ -146,11 +144,18 @@ def main():
     found = list(problems_in(commits, public, terms, set(args.new_file)))
     if found:
         stop("\n- " + "\n- ".join(found))
+    try:
+        held = classify(added(commits), "code")
+    except Unavailable as e:
+        stop(f"Perplexity could not check the text ({e})")
+    if held:
+        stop("ask the owner about each of these. If the owner says it may be public, add its id to "
+             "guard/reviewed.txt:\n- " + "\n- ".join(held))
 
     if not args.publish:
         print(git("log", "-p", "--reverse", "--no-color", "--format=commit %H%nAuthor: %an <%ae>%n%n%B", "origin/main..HEAD"))
-        print(f"\nThe scan found nothing in {len(commits)} new commit(s). It can't recognize private prose, "
-              f"so read everything above.\nIf all of it may be public: --publish {head}\nLock on GitHub: {lock_state()}")
+        print(f"\nThe scan and Perplexity found nothing in {len(commits)} new commit(s). Both can miss "
+              f"private prose, so read everything above.\nIf all of it may be public: --publish {head}\nLock on GitHub: {lock_state()}")
         return
     if args.publish != head:
         stop(f"the commit you approved is not the current one, {head}. Read the new diff first")

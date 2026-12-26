@@ -20,7 +20,8 @@ Don't use `git push`. Publish with the guard:
 
 1. Commit with a noreply email address, such as `noreply@anthropic.com`.
 2. Run `python3 guard/publish.py --terms FILE`. FILE is the private list of names and phrases that must not appear here. It is kept outside this repository.
-3. Read the whole diff it prints. The scan finds listed phrases, keys, addresses and paths. It can't recognize private prose.
-4. Run it again with `--publish` and the commit it names.
+3. The guard first looks for listed phrases, keys, addresses and paths on this machine. If it finds none, it sends the added text to Perplexity Decider, which holds anything that looks like a password, private facts, personal writing or a private computer. It needs `PERPLEXITY_API_KEY`, and it stops if Perplexity doesn't answer. Add a held piece's id to `guard/reviewed.txt` only after the owner has read the piece and said it may be public.
+4. Read the whole diff it prints. Both checks can miss private prose.
+5. Run it again with `--publish` and the commit it names.
 
 If GitHub refuses the push, the lock is on. Only the owner turns it off, under Settings > Rules > Rulesets, and turns it back on after the release.
