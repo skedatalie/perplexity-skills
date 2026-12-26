@@ -46,10 +46,13 @@ COMMON = {
         "It uses general words, a public website address or a placeholder."),
 }
 QUESTIONS = {
-    "code": {**COMMON, "personal writing": yes_no(
-        "Is any of the text a passage of someone's own essay, story, diary, letter, email or notes?",
-        "It holds sentences from a personal or academic piece of writing, a message, or private notes.",
-        "It is software, instructions, settings, documentation, a policy page, or instructions about writing.")},
+    # Decider can't know whether a piece is already out, so the owner clears published ones.
+    "code": {**COMMON, "writing meant for publication": yes_no(
+        "Is any of the text a passage from a piece of writing being prepared for publication, such as an essay, "
+        "article, academic paper, story, play or book?",
+        "It holds sentences of the piece itself: argument, narration, dialogue or analysis.",
+        "It is software, instructions, settings, documentation, a citation, a letter, an email, a reminder, "
+        "a casual note, or instructions about writing.")},
     # Essays belong on a site, so there only messages and working notes are held.
     "site": {**COMMON, "message or working note": yes_no(
         "Is any of the text a private message, a diary entry, or a working note that was not meant for readers?",
