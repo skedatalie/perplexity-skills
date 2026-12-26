@@ -1,0 +1,9 @@
+{
+  "title": "Claim check",
+  "verdicts": [
+    "Supported",
+    "Supported in part",
+    "Contradicted",
+    "Unresolved"
+  ]
+}
